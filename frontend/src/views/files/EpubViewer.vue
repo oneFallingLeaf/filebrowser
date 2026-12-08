@@ -9,7 +9,7 @@
       ></div>
     </div>
     <div v-if="!isReady" class="loading-indicator" role="status">
-      <p>{{ loadFailed ? $t("epub.openError") : $t("general.loading", { suffix: "..." }) }}</p>
+      <p>{{ loadFailed ? t("epub.openError") : t("general.loading", { suffix: "..." }) }}</p>
     </div>
     <EpubReaderToolbar
       v-if="!loadFailed"
@@ -34,11 +34,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 import type { Book, Location, NavItem, Rendition } from "@likecoin/epub-ts";
-import { state, mutations, getters } from "@/store";
-import { resourcesApi } from "@/api";
+import { state, mutations, getters } from "@/store/index.ts";
+import { resourcesApi } from "@/api/index.js";
 import { ensureViewToken, requestViewIdentity, getCachedViewToken, getRequestViewToken } from "@/api/viewToken.js";
+import { useI18n } from "@/i18n/index.ts";
 import EpubReaderToolbar from "./epub/EpubReaderToolbar.vue";
 import { AutoHideMenus, shouldToggleMenusForClick } from "./epub/autoHideMenus";
 import { LazyArchiveResources } from "./epub/lazyArchiveResources";
@@ -56,6 +57,8 @@ import {
 } from "./epub/readerAppearance";
 
 defineOptions({ name: "epubViewer" });
+
+const { t } = useI18n();
 
 /** Hash format: `#epubcfi=<encodeURIComponent(epub-cfi)>` — distinct from listing `#filename` hashes. */
 const EPUB_HASH_PREFIX = "epubcfi=";
@@ -122,7 +125,7 @@ const chapterTitle = ref("");
 const pageNumber = ref(0);
 const pageTotal = ref(0);
 const menusHidden = ref(false);
-const viewer = ref<HTMLElement | null>(null);
+const viewer = useTemplateRef<HTMLElement>("viewer");
 const appearance = ref(readReaderAppearance());
 
 const activePalette = computed(() => resolvePalette(appearance.value.theme, getters.isDarkMode()));
