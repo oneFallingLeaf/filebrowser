@@ -22,28 +22,54 @@
       :fixed-layout="fixedLayout"
       :right-to-left="rightToLeft"
       :hidden="menusHidden"
+      :toc-open="tocOpen"
       :chapter-title="chapterTitle"
       :page-number="pageNumber"
       :page-total="pageTotal"
       @previous="prevPage"
       @next="nextPage"
+      @toggle-toc="toggleToc"
       @menu-enter="autoHide.setMenuHovered(true)"
       @menu-leave="autoHide.setMenuHovered(false)"
+    />
+    <EpubTocDrawer
+      v-if="!loadFailed && isReady"
+      :open="tocOpen"
+      :entries="tocEntries"
+      :active-id="activeTocId"
+      :book-title="bookTitle"
+      @select="onSelectTocEntry"
+      @close="tocOpen = false"
     />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
-import type { Book, Location, NavItem, Rendition } from "@likecoin/epub-ts";
+import type { Book, Location, Rendition } from "@likecoin/epub-ts";
 import { state, mutations, getters } from "@/store/index.ts";
 import { resourcesApi } from "@/api/index.js";
 import { ensureViewToken, requestViewIdentity, getCachedViewToken, getRequestViewToken } from "@/api/viewToken.js";
 import { useI18n } from "@/i18n/index.ts";
 import EpubReaderToolbar from "./epub/EpubReaderToolbar.vue";
+import EpubTocDrawer from "./epub/EpubTocDrawer.vue";
 import { AutoHideMenus, shouldToggleMenusForClick } from "./epub/autoHideMenus";
+import {
+  forceRelayoutRendition,
+  snapPaginatedScroll,
+  snapStageDimensions,
+  snapStageHeight,
+  snapStageWidth,
+  syncSpreadSetting,
+} from "./epub/layoutSync";
 import { LazyArchiveResources } from "./epub/lazyArchiveResources";
 import { pageTurnForKey } from "./epub/pageTurnShortcut";
+import {
+  findActiveTocEntry,
+  flattenToc,
+  resolveTocTarget,
+  type TocEntry,
+} from "./epub/tocNavigation";
 import {
   MIN_SPREAD_WIDTH,
   chapterFontStyles,
@@ -89,44 +115,26 @@ function cfiToString(cfi: unknown): string {
   return "";
 }
 
-function normalizeHref(href: string): string {
-  const withoutHash = href.split("#")[0] ?? "";
-  try {
-    return decodeURIComponent(withoutHash).replace(/^\/+/, "");
-  } catch {
-    return withoutHash.replace(/^\/+/, "");
-  }
-}
-
-function findTocLabel(items: NavItem[] | undefined, targetHref: string): string {
-  if (!items?.length || !targetHref) return "";
-  const normalizedTarget = normalizeHref(targetHref);
-  for (const item of items) {
-    const normalizedItem = normalizeHref(item.href ?? "");
-    if (
-      normalizedItem &&
-      (normalizedItem === normalizedTarget ||
-        normalizedTarget.endsWith(`/${normalizedItem}`) ||
-        normalizedItem.endsWith(`/${normalizedTarget}`))
-    ) {
-      return (item.label ?? "").trim();
-    }
-    const nested = findTocLabel(item.subitems, targetHref);
-    if (nested) return nested;
-  }
-  return "";
-}
-
 const isReady = ref(false);
 const loadFailed = ref(false);
 const fixedLayout = ref(false);
 const rightToLeft = ref(false);
 const chapterTitle = ref("");
+const bookTitle = ref("");
+const tocOpen = ref(false);
+const tocEntries = ref<TocEntry[]>([]);
+const currentHref = ref("");
+const selectedTocId = ref("");
 const pageNumber = ref(0);
 const pageTotal = ref(0);
 const menusHidden = ref(false);
 const viewer = useTemplateRef<HTMLElement>("viewer");
 const appearance = ref(readReaderAppearance());
+
+const activeTocEntry = computed(() =>
+  findActiveTocEntry(tocEntries.value, currentHref.value, selectedTocId.value),
+);
+const activeTocId = computed(() => activeTocEntry.value?.id ?? "");
 
 const activePalette = computed(() => resolvePalette(appearance.value.theme, getters.isDarkMode()));
 const chapterFontCss = computed(() => chapterFontStyles(appearance.value.font, fixedLayout.value));
@@ -141,14 +149,17 @@ const containerStyle = computed(() =>
       },
 );
 
-const shouldPinMenus = computed(
-  () =>
-    !isReady.value ||
-    loadFailed.value ||
-    state.prompts.length > 0 ||
-    state.isSearchActive ||
-    getters.isSidebarVisible(),
+const hasExternalOverlay = computed(
+  () => state.prompts.length > 0 || state.isSearchActive || getters.isSidebarVisible(),
 );
+
+const shouldPinMenus = computed(
+  () => !isReady.value || loadFailed.value || tocOpen.value || hasExternalOverlay.value,
+);
+
+watch(hasExternalOverlay, (active) => {
+  if (active) tocOpen.value = false;
+});
 
 const autoHide = new AutoHideMenus({
   onVisibilityChange(visible) {
@@ -183,9 +194,11 @@ let prefetchHandle: number | null = null;
 let prefetchUsesIdle = false;
 let lastRenderedWidth = 0;
 let lastRenderedHeight = 0;
+let lastDevicePixelRatio = window.devicePixelRatio || 1;
 let lastPointerSample = 0;
 let isUnmounted = false;
 let onRelocatedHandler: ((loc: Location) => void) | null = null;
+let onResizedHandler: ((size: { width: number; height: number }) => void) | null = null;
 let onWindowHashChangeHandler: (() => void) | null = null;
 
 function cancelPrefetch() {
@@ -232,20 +245,75 @@ async function applyPageLayoutChange() {
   await nextTick();
   if (isUnmounted || rendition !== currentRendition) return;
 
-  currentRendition.spread(spreadModeForLayout(appearance.value.pageLayout), MIN_SPREAD_WIDTH);
-  const width = viewerEl.clientWidth;
-  const height = viewerEl.clientHeight;
-  if (width > 0 && height > 0 && (width !== lastRenderedWidth || height !== lastRenderedHeight)) {
-    lastRenderedWidth = width;
-    lastRenderedHeight = height;
-    currentRendition.resize(width, height, cfi || undefined);
-  } else if (cfi) {
-    void currentRendition.display(cfi).catch(() => {});
+  const size = snapStageDimensions(viewerEl.getBoundingClientRect());
+  if (size.width > 0 && size.height > 0) {
+    lastRenderedWidth = size.width;
+    lastRenderedHeight = size.height;
+    lastDevicePixelRatio = window.devicePixelRatio || 1;
+    forceRelayoutRendition(
+      currentRendition,
+      size,
+      spreadModeForLayout(appearance.value.pageLayout),
+      MIN_SPREAD_WIDTH,
+      cfi || undefined,
+    );
   }
 }
 
+function scheduleViewportRelayout() {
+  const viewerEl = viewer.value;
+  if (!viewerEl || !isReady.value) return;
+  const size = snapStageDimensions(viewerEl.getBoundingClientRect());
+  const dpr = window.devicePixelRatio || 1;
+  if (
+    !size.width ||
+    !size.height ||
+    (size.width === lastRenderedWidth &&
+      size.height === lastRenderedHeight &&
+      dpr === lastDevicePixelRatio)
+  ) {
+    return;
+  }
+  if (resizeTimer !== null) {
+    clearTimeout(resizeTimer);
+  }
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = null;
+    const currentRendition = rendition;
+    const el = viewer.value;
+    if (isUnmounted || !currentRendition || !el) return;
+    const current = snapStageDimensions(el.getBoundingClientRect());
+    const currentDpr = window.devicePixelRatio || 1;
+    if (
+      current.width > 0 &&
+      current.height > 0 &&
+      (current.width !== lastRenderedWidth ||
+        current.height !== lastRenderedHeight ||
+        currentDpr !== lastDevicePixelRatio)
+    ) {
+      const cfi = cfiToString(currentRendition.location?.start?.cfi);
+      lastRenderedWidth = current.width;
+      lastRenderedHeight = current.height;
+      lastDevicePixelRatio = currentDpr;
+      forceRelayoutRendition(
+        currentRendition,
+        current,
+        spreadModeForLayout(appearance.value.pageLayout),
+        MIN_SPREAD_WIDTH,
+        cfi || undefined,
+      );
+    }
+  }, 100);
+}
+
 watch(
-  [() => appearance.value.pageLayout, pageMaxWidth],
+  [
+    () => appearance.value.pageLayout,
+    pageMaxWidth,
+    () => appearance.value.font,
+    () => appearance.value.size,
+    () => appearance.value.lineSpacing,
+  ],
   () => {
     void applyPageLayoutChange();
   },
@@ -257,6 +325,26 @@ function nextPage() {
 
 function prevPage() {
   void rendition?.prev();
+}
+
+function toggleToc() {
+  tocOpen.value = !tocOpen.value;
+}
+
+function onSelectTocEntry(entry: TocEntry) {
+  if (!entry.href) return;
+  selectedTocId.value = entry.id;
+  chapterTitle.value = entry.label;
+  tocOpen.value = false;
+
+  const spineHrefs = (book?.spine?.items ?? [])
+    .map((item) => item.href)
+    .filter((href): href is string => Boolean(href));
+  const navPath = book?.packaging?.navPath || book?.packaging?.ncxPath || undefined;
+  const target = resolveTocTarget(entry.href, spineHrefs, navPath);
+  if (target) {
+    void rendition?.display(target).catch(() => {});
+  }
 }
 
 function samplePointerY(viewportY: number) {
@@ -290,7 +378,7 @@ function onIframeClick(event: MouseEvent) {
 
 function onContainerClick(event: MouseEvent) {
   const target = event.target as Element | null;
-  if (target?.closest?.(".epub-toolbar")) return;
+  if (target?.closest?.(".epub-toolbar, .epub-toc-drawer, .epub-toc-backdrop")) return;
   const selection = window.getSelection?.()?.toString() ?? "";
   if (shouldToggleMenusForClick(target, selection)) {
     autoHide.toggle();
@@ -299,7 +387,7 @@ function onContainerClick(event: MouseEvent) {
 
 function updateMenuFocusState() {
   const active = document.activeElement;
-  const inMenu = Boolean(active?.closest?.("header.flexbar, .epub-toolbar"));
+  const inMenu = Boolean(active?.closest?.("header.flexbar, .epub-toolbar, .epub-toc-drawer"));
   autoHide.setFocused(inMenu);
 }
 
@@ -321,6 +409,20 @@ function turnPageWithKey(event: KeyboardEvent) {
     state.prompts.length ||
     !viewer.value?.getClientRects().length
   ) {
+    return;
+  }
+
+  if (tocOpen.value) {
+    if (
+      event.key === "Escape" &&
+      !event.defaultPrevented &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      event.preventDefault();
+      tocOpen.value = false;
+    }
     return;
   }
 
@@ -432,8 +534,16 @@ onMounted(async () => {
       flow: "paginated",
     });
     rendition = newRendition;
-    newRendition.hooks.content.register((contents: { document: Document }) => {
+    newRendition.hooks.content.register((contents: { document: Document; expand?: () => void }) => {
       setChapterStyles(contents.document, chapterCss.value, chapterFontCss.value);
+      const fonts = contents.document.fonts;
+      if (appearance.value.font !== "publisher" && fonts?.ready) {
+        void fonts.ready.then(() => {
+          if (isUnmounted || rendition !== newRendition) return;
+          contents.expand?.();
+          snapPaginatedScroll(newRendition, rightToLeft.value);
+        });
+      }
     });
 
     let manager: object | undefined;
@@ -450,7 +560,18 @@ onMounted(async () => {
           set: (created: typeof stage) => {
             if (created) {
               const size = created.size.bind(created);
-              created.size = (width, height) => size(width ?? "100%", height ?? "100%");
+              created.size = (width, height) => {
+                const measured = snapStageDimensions(viewerEl.getBoundingClientRect());
+                const nextWidth =
+                  typeof width === "number" && width > 0
+                    ? snapStageWidth(width)
+                    : measured.width || width || "100%";
+                const nextHeight =
+                  typeof height === "number" && height > 0
+                    ? snapStageHeight(height)
+                    : measured.height || height || "100%";
+                return size(nextWidth, nextHeight);
+              };
             }
             stage = created;
           },
@@ -462,22 +583,44 @@ onMounted(async () => {
     if (isUnmounted) return;
     fixedLayout.value = newRendition.layout()?.name === "pre-paginated";
     rightToLeft.value = newBook.packaging?.metadata.direction === "rtl";
+    bookTitle.value = (newBook.packaging?.metadata?.title ?? "").trim();
+    tocEntries.value = flattenToc(newBook.navigation?.toc);
+    syncSpreadSetting(newRendition, spreadModeForLayout(appearance.value.pageLayout), MIN_SPREAD_WIDTH);
 
-    // Re-apply layout width if fixed-layout changed container constraints before initial display.
+    onResizedHandler = (size: { width: number; height: number }) => {
+      if (size.width > 0 && size.height > 0) {
+        lastRenderedWidth = size.width;
+        lastRenderedHeight = size.height;
+      }
+    };
+    newRendition.on("resized", onResizedHandler);
+
+    // Wait for Vue to apply any fixedLayout maxWidth update before attachTo/display measures viewerEl.
     await nextTick();
     if (isUnmounted) return;
-    lastRenderedWidth = viewerEl.clientWidth;
-    lastRenderedHeight = viewerEl.clientHeight;
+    const initialSize = snapStageDimensions(viewerEl.getBoundingClientRect());
+    lastRenderedWidth = initialSize.width;
+    lastRenderedHeight = initialSize.height;
+    lastDevicePixelRatio = window.devicePixelRatio || 1;
 
     onRelocatedHandler = (loc: Location) => {
+      snapPaginatedScroll(newRendition, rightToLeft.value);
       const start = loc?.start;
       if (start?.displayed) {
         pageNumber.value = start.displayed.page ?? 0;
         pageTotal.value = start.displayed.total ?? 0;
       }
       if (start?.href) {
-        const label = findTocLabel(newBook.navigation?.toc, start.href);
-        if (label) chapterTitle.value = label;
+        currentHref.value = start.href;
+        const active = findActiveTocEntry(tocEntries.value, start.href, selectedTocId.value);
+        if (active) {
+          chapterTitle.value = active.label;
+          if (selectedTocId.value && active.id !== selectedTocId.value) {
+            selectedTocId.value = "";
+          }
+        } else {
+          selectedTocId.value = "";
+        }
       }
       if (typeof start?.index === "number") {
         scheduleNextChapterPrefetch(start.index);
@@ -516,31 +659,9 @@ onMounted(async () => {
     };
     window.addEventListener("hashchange", onWindowHashChangeHandler);
 
-    resizeObserver = new ResizeObserver(() => {
-      const width = viewerEl.clientWidth;
-      const height = viewerEl.clientHeight;
-      if (!width || !height || (width === lastRenderedWidth && height === lastRenderedHeight)) {
-        return;
-      }
-      if (resizeTimer !== null) {
-        clearTimeout(resizeTimer);
-      }
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        const currentWidth = viewerEl.clientWidth;
-        const currentHeight = viewerEl.clientHeight;
-        if (
-          currentWidth > 0 &&
-          currentHeight > 0 &&
-          (currentWidth !== lastRenderedWidth || currentHeight !== lastRenderedHeight)
-        ) {
-          lastRenderedWidth = currentWidth;
-          lastRenderedHeight = currentHeight;
-          rendition?.resize(currentWidth, currentHeight);
-        }
-      }, 100);
-    });
+    resizeObserver = new ResizeObserver(scheduleViewportRelayout);
     resizeObserver.observe(viewerEl);
+    window.addEventListener("resize", scheduleViewportRelayout);
 
     isReady.value = true;
     window.addEventListener("keydown", turnPageWithKey);
@@ -565,9 +686,14 @@ onBeforeUnmount(() => {
   window.removeEventListener("mousemove", onWindowMouseMove);
   window.removeEventListener("focusin", onWindowFocusIn);
   window.removeEventListener("focusout", onWindowFocusOut);
+  window.removeEventListener("resize", scheduleViewportRelayout);
   rendition?.off("keydown", turnPageWithKey);
   rendition?.off("mousemove", onIframeMouseMove);
   rendition?.off("click", onIframeClick);
+  if (rendition && onResizedHandler) {
+    rendition.off("resized", onResizedHandler);
+    onResizedHandler = null;
+  }
   resizeObserver?.disconnect();
   resizeObserver = null;
   if (resizeTimer !== null) {
@@ -632,6 +758,8 @@ onBeforeUnmount(() => {
 }
 
 .epub-pages {
+  display: flex;
+  justify-content: center;
   width: 100%;
   height: 100%;
   min-width: 0;

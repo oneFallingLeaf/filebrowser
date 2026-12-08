@@ -998,6 +998,9 @@ export interface MessageParams {
   "epub.font": never;
   "epub.textSize": never;
   "epub.lineSpacing": never;
+  "epub.tableOfContents": never;
+  "epub.contents": never;
+  "epub.noTableOfContents": never;
   "epub.openError": never;
   "epub.layouts.auto": never;
   "epub.layouts.single": never;
