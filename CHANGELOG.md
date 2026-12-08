@@ -11,6 +11,9 @@ All notable changes to this project will be documented in this file. For commit 
  - [Moderate] SSO, LDAP, JWT and proxy logins now check the account's login method before syncing admin rights, so a rejected login can no longer change a password account's admin flag (GHSA-fq48-f3rg-3wh7) reporter @joostgrunwald
  - [Moderate] WebDAV MOVE now enforces destination folder and user quotas like the REST move (GHSA-3cfj-2w5p-4crc) reporter @haolin-chen-actava
 
+ **Bug Fixes**:
+ - WebDAV MOVE quota admission now runs before overwrite deletes the destination, returns HTTP 507 on refusal, uses filesystem-accurate move sizes (including empty directories and stale directory rollups), and debits source folder quotas on move-out consistently with REST.
+
 ## v2.2.0
 
  **New Features**:
