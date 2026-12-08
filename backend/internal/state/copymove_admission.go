@@ -11,17 +11,17 @@ import (
 )
 
 // CopyMovePathSizes returns logical (accounted) and indexed byte sizes for a move/copy item.
-func CopyMovePathSizes(sourceName, indexPath, realPath string, isDir bool) (logical int64, indexed int64, ok bool) {
+func CopyMovePathSizes(sourceName, indexPath, realPath string, isDir bool) (logical int64, indexed int64, found bool) {
 	idx := indexing.GetIndex(sourceName)
 	if idx == nil || realPath == "" {
-		sz, ok := IndexedPathBytes(sourceName, indexPath, isDir)
-		return sz, sz, ok
+		sz, have := IndexedPathBytes(sourceName, indexPath, isDir)
+		return sz, sz, have
 	}
 	if !isDir {
 		st, err := os.Stat(realPath)
 		if err != nil {
-			sz, ok := IndexedPathBytes(sourceName, indexPath, false)
-			return sz, sz, ok
+			sz, have := IndexedPathBytes(sourceName, indexPath, false)
+			return sz, sz, have
 		}
 		logical = st.Size()
 		if idx.Config.UseLogicalSize {
@@ -34,10 +34,10 @@ func CopyMovePathSizes(sourceName, indexPath, realPath string, isDir bool) (logi
 	walkLogical, walkIndexed, walkErr := directoryUsageWalk(idx, realPath)
 	if walkErr == nil {
 		logical, indexed = walkLogical, walkIndexed
-		ok = true
+		found = true
 	}
 	if rollupIndexed, hasRollup := IndexedPathBytes(sourceName, indexPath, true); hasRollup {
-		ok = true
+		found = true
 		if idx.Config.UseLogicalSize {
 			if rollupIndexed > indexed {
 				indexed = rollupIndexed
@@ -47,10 +47,10 @@ func CopyMovePathSizes(sourceName, indexPath, realPath string, isDir bool) (logi
 			indexed = rollupIndexed
 		}
 	}
-	if !ok && walkErr != nil {
+	if !found && walkErr != nil {
 		return 0, 0, false
 	}
-	return logical, indexed, true
+	return logical, indexed, found
 }
 
 func directoryUsageWalk(idx *indexing.Index, realDir string) (logical int64, indexed int64, err error) {
