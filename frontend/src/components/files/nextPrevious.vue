@@ -585,8 +585,8 @@ export default {
       if (this.isMediaFile && !event.ctrlKey || event.repeat) {
         return;
       }
-      // If we're in the editor, don't handle arrow keys to avoid change of file mistakenly.
-      const blockedViews = ['editor'];
+      // In the editor or EPUB reader, arrows are local to the document.
+      const blockedViews = ['editor', 'epubViewer'];
       if (blockedViews.includes(this.currentView)) {
         return;
       }

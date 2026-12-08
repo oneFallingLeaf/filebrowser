@@ -1,0 +1,6 @@
+# Build assets: (cd frontend && npm ci && npm run build:docker)
+# Then from the repo root: podman build --format docker -f _docker/Dockerfile.epub backend/internal/web/dist
+# This pinned upstream image and the frontend in this branch are both v2.1.6-beta.
+FROM docker.io/gtstef/filebrowser@sha256:1a5d65aaaa3c0996581b55559005f21de3c6cd6f7bf0de61d117a739b6ebf350
+LABEL org.opencontainers.image.version="v2.1.6-beta-epub.2"
+COPY --chown=1000:1000 ./ /home/filebrowser/internal/web/dist/

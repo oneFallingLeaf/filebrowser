@@ -1,24 +1,32 @@
 <template>
   <div class="epub-container">
-    <div v-if="!isReady" class="loading-indicator">
-      <p>{{ $t("general.loading", { suffix: "..." }) }}</p>
+    <div ref="viewer" class="epub-pages" :class="{ ready: isReady }"></div>
+    <div v-if="!isReady" class="loading-indicator" role="status">
+      <p>{{ loadFailed ? $t("epub.openError") : $t("general.loading", { suffix: "..." }) }}</p>
     </div>
-
-    <div id="viewer" ref="viewer" :class="{ ready: isReady }"></div>
-
-    <div v-if="isReady" class="navigation">
-      <button type="button" @click="prevPage" class="nav-button">&lt;</button> <!-- eslint-disable-line @intlify/vue-i18n/no-raw-text -->
-      <button type="button" @click="nextPage" class="nav-button">&gt;</button> <!-- eslint-disable-line @intlify/vue-i18n/no-raw-text -->
-    </div>
+    <EpubReaderToolbar
+      v-if="!loadFailed"
+      v-show="isReady"
+      v-model:theme="appearance.theme"
+      v-model:font="appearance.font"
+      v-model:size="appearance.size"
+      :fixed-layout="fixedLayout"
+      :right-to-left="rightToLeft"
+      @previous="prevPage"
+      @next="nextPage"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Book, Rendition } from "@likecoin/epub-ts";
 import { state, mutations, getters } from "@/store";
 import { resourcesApi } from "@/api";
 import { ensureViewToken, requestViewIdentity, getCachedViewToken, getRequestViewToken } from "@/api/viewToken.js";
+import EpubReaderToolbar from "./epub/EpubReaderToolbar.vue";
+import { pageTurnForKey } from "./epub/pageTurnShortcut";
+import { chapterStyles, readReaderAppearance, saveReaderAppearance, setChapterStyles } from "./epub/readerAppearance";
 
 defineOptions({ name: "epubViewer" });
 
@@ -50,9 +58,20 @@ function cfiToString(cfi: unknown): string {
   return "";
 }
 
-const isReady = ref(false); // to indicate when the book is loaded
-const floatIn = ref(false); // for the animation
+const isReady = ref(false);
+const loadFailed = ref(false);
+const fixedLayout = ref(false);
+const rightToLeft = ref(false);
 const viewer = ref<HTMLElement | null>(null);
+const appearance = ref(readReaderAppearance());
+const chapterCss = computed(() => chapterStyles(appearance.value, getters.isDarkMode(), fixedLayout.value));
+
+watch(appearance, saveReaderAppearance, { deep: true });
+watch(chapterCss, (css) => {
+  for (const contents of rendition?.getContents() ?? []) {
+    setChapterStyles(contents.document, css);
+  }
+});
 
 let book: Book | null = null;
 let rendition: Rendition | null = null;
@@ -63,19 +82,6 @@ let isUnmounted = false;
 let onRelocatedHandler: ((loc: unknown) => void) | null = null;
 let onWindowHashChangeHandler: (() => void) | null = null;
 
-function applyTheme() {
-  if (!rendition) return;
-  const rootStyle = getComputedStyle(document.documentElement);
-  const background = rootStyle.getPropertyValue("--background").trim();
-  const text = rootStyle.getPropertyValue("--textPrimary").trim();
-  const link = rootStyle.getPropertyValue("--primaryColor").trim();
-  rendition.themes.default({
-    "html, body": { background: `${background} !important`, color: `${text} !important` },
-    "body *": { color: `${text} !important` },
-    "body a, body a *": { color: `${link} !important` },
-  });
-}
-
 function nextPage() {
   void rendition?.next();
 }
@@ -84,11 +90,17 @@ function prevPage() {
   void rendition?.prev();
 }
 
-function onLoadComponentError(error: unknown) {
-  console.error("Error loading EPUB file:", error);
-}
+function turnPageWithKey(event: KeyboardEvent) {
+  if (!isReady.value || getters.currentView() !== "epubViewer" ||
+    state.isSearchActive || state.prompts.length || !viewer.value?.getClientRects().length) return;
 
-watch(() => getters.isDarkMode(), () => { applyTheme() }, { flush: "post" });
+  const turn = pageTurnForKey(event, rightToLeft.value);
+  if (!turn) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  if (turn === "next") nextPage();
+  else prevPage();
+}
 
 onMounted(async () => {
   mutations.resetSelected();
@@ -141,18 +153,23 @@ onMounted(async () => {
 
     // Initialize the EPUB book (async)
     const { default: ePub } = await import("@likecoin/epub-ts");
-    if (isUnmounted) return;
+    const viewerEl = viewer.value;
+    if (isUnmounted || !viewerEl) return;
     const newBook = ePub(epubUrl, { openAs: "epub" });
     book = newBook;
+    newBook.on("openFailed", () => { loadFailed.value = true; });
 
-    // Render the book to the viewer div
-    const newRendition = newBook.renderTo("viewer", {
+    // Pass this instance's element; the file view may mount multiple preview panes.
+    const newRendition = newBook.renderTo(viewerEl, {
       width: "100%",
       height: "100%",
       spread: "auto",
       flow: "paginated",
     });
     rendition = newRendition;
+    newRendition.hooks.content.register((contents: { document: Document }) => {
+      setChapterStyles(contents.document, chapterCss.value);
+    });
 
     let manager: object | undefined;
     Object.defineProperty(newRendition, "manager", {
@@ -176,6 +193,11 @@ onMounted(async () => {
       },
     });
 
+    await newRendition.started;
+    if (isUnmounted) return;
+    fixedLayout.value = newRendition.layout()?.name === "pre-paginated";
+    rightToLeft.value = newBook.packaging?.metadata.direction === "rtl";
+
     // restore from `#epubcfi=...` if present, else first linear chapter
     const initialCfi = parseEpubCfiFromHash();
     try {
@@ -188,8 +210,6 @@ onMounted(async () => {
       await newRendition.display();
     }
     if (isUnmounted) return;
-
-    applyTheme();
 
     onRelocatedHandler = (loc: unknown) => {
       const start = (loc as { start?: { cfi?: unknown } })?.start;
@@ -212,32 +232,35 @@ onMounted(async () => {
     };
     window.addEventListener("hashchange", onWindowHashChangeHandler);
 
-    const viewerEl = viewer.value;
-    if (viewerEl) {
-      resizeObserver = new ResizeObserver(() => {
-        if (resizeTimer !== null) {
-          clearTimeout(resizeTimer);
-        }
-        resizeTimer = window.setTimeout(() => {
-          resizeTimer = null;
+    resizeObserver = new ResizeObserver(() => {
+      if (resizeTimer !== null) {
+        clearTimeout(resizeTimer);
+      }
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        if (viewerEl.clientWidth && viewerEl.clientHeight) {
           rendition?.resize(viewerEl.clientWidth, viewerEl.clientHeight);
-        }, 100);
-      });
-      resizeObserver.observe(viewerEl);
-    }
+        }
+      }, 100);
+    });
+    resizeObserver.observe(viewerEl);
 
-    // flags to show the book and trigger animation
     isReady.value = true;
-    setTimeout(() => {
-      floatIn.value = true;
-    }, 100); // slight delay to allow rendering
+    window.addEventListener("keydown", turnPageWithKey);
+    // epub-ts forwards key events from each chapter iframe as it is rendered.
+    newRendition.on("keydown", turnPageWithKey);
   } catch (error) {
-    onLoadComponentError(error);
+    if (!isUnmounted) {
+      loadFailed.value = true;
+      console.error("Error loading EPUB file:", error);
+    }
   }
 });
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  window.removeEventListener("keydown", turnPageWithKey);
+  rendition?.off("keydown", turnPageWithKey);
   resizeObserver?.disconnect();
   resizeObserver = null;
   if (resizeTimer !== null) {
@@ -265,13 +288,17 @@ onBeforeUnmount(() => {
 <style scoped>
 .epub-container {
   position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
   width: 100%;
   height: 100%;
-  background-color: var(--background); /* background for the reader */
+  background-color: var(--background);
   z-index: 1000;
 }
 
 .loading-indicator {
+  position: absolute;
+  inset: 0;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -280,44 +307,12 @@ onBeforeUnmount(() => {
   color: var(--textSecondary);
 }
 
-/* The viewer must have a defined height for epub.js to work */
-#viewer {
-  width: 100%;
-  height: 100%;
-  visibility: hidden; /* Hide until ready to prevent flicker */
+.epub-pages {
+  min-width: 0;
+  visibility: hidden;
 }
 
-#viewer.ready {
+.epub-pages.ready {
   visibility: visible;
-}
-
-.navigation {
-  position: absolute;
-  bottom: 1em;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 1001; /* Ensure controls are on top */
-  display: flex;
-  gap: 1em;
-  background-color: var(--surfacePrimary);
-  padding: 0.5em;
-  border-radius: var(--borderRadius);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 10%);
-  align-items: center;
-}
-
-.nav-button {
-  background-color: transparent;
-  border-radius: var(--borderRadius);
-  font-size: 1.5em;
-  color: var(--textPrimary);
-  cursor: pointer;
-  padding: 0.25em 1em;
-  transition: background-color 0.2s;
-}
-
-.nav-button:hover {
-  background-color: var(--hoverOverlay);
-  color: var(--primaryColor);
 }
 </style>

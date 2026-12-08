@@ -991,6 +991,26 @@
       "showPeaksDescription": "Small white peak indicators above each bar"
     }
   },
+  "epub": {
+    "readerControls": "EPUB reader controls",
+    "previousPage": "Previous page",
+    "nextPage": "Next page",
+    "theme": "Reading theme",
+    "font": "Reading font",
+    "textSize": "Text size",
+    "openError": "This EPUB could not be opened. Try downloading it and opening it in another reader.",
+    "themes": {
+      "app": "Match app",
+      "light": "Light",
+      "dark": "Dark",
+      "sepia": "Sepia"
+    },
+    "fonts": {
+      "publisher": "Publisher default",
+      "literata": "Literata",
+      "atkinson": "Atkinson Hyperlegible"
+    }
+  },
   "fileSizeAnalyzer": {
     "title": "File Size Analyzer",
     "largerThan": "Larger Than (MB)",
