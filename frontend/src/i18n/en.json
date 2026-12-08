@@ -995,10 +995,21 @@
     "readerControls": "EPUB reader controls",
     "previousPage": "Previous page",
     "nextPage": "Next page",
+    "pageLayout": "Layout",
     "theme": "Reading theme",
     "font": "Reading font",
     "textSize": "Text size",
+    "lineSpacing": "Line spacing",
     "openError": "This EPUB could not be opened. Try downloading it and opening it in another reader.",
+    "layouts": {
+      "auto": "Two pages (auto)",
+      "single": "Single page"
+    },
+    "lineSpacings": {
+      "compact": "Compact",
+      "comfortable": "Comfortable",
+      "relaxed": "Relaxed"
+    },
     "themes": {
       "app": "Match app",
       "light": "Light",

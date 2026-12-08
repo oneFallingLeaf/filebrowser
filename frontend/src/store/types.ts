@@ -303,6 +303,7 @@ export interface StoreState {
   activeSettingsView: string;
   isSearchActive: boolean;
   showSidebar: boolean;
+  chromeHidden: boolean;
   displayPreferences: unknown;
   enforcedUserDefaults: {
     listing?: {

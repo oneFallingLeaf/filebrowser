@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pageTurnForKey } from "./pageTurnShortcut";
+import { pageTurnForKey } from "./pageTurnShortcut.ts";
 
 function keydown(key: string, init: KeyboardEventInit = {}) {
   return new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
@@ -12,6 +12,17 @@ describe("EPUB page-turn shortcuts", () => {
     expect(pageTurnForKey(keydown("ArrowLeft"), true)).toBe("next");
     expect(pageTurnForKey(keydown("ArrowRight"), true)).toBe("previous");
     expect(pageTurnForKey(keydown("ArrowDown"), false)).toBeNull();
+  });
+
+  it("supports PageUp, PageDown, Space, and Shift+Space for reading", () => {
+    expect(pageTurnForKey(keydown("PageDown"), false)).toBe("next");
+    expect(pageTurnForKey(keydown("PageUp"), false)).toBe("previous");
+    expect(pageTurnForKey(keydown(" "), false)).toBe("next");
+    expect(pageTurnForKey(keydown(" ", { shiftKey: true }), false)).toBe("previous");
+
+    const button = document.createElement("button");
+    button.addEventListener("keydown", (event) => expect(pageTurnForKey(event, false)).toBeNull());
+    button.dispatchEvent(keydown(" "));
   });
 
   it("leaves browser shortcuts, keyboard selections and handled events alone", () => {

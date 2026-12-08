@@ -30,6 +30,7 @@ export const state: StoreState = reactive({
   activeSettingsView: "",
   isSearchActive: false,
   showSidebar: false,
+  chromeHidden: false,
   displayPreferences: {},
   enforcedUserDefaults: {},
   sidebarLinkDefaultsPolicy: { items: [] },

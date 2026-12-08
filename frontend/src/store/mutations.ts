@@ -407,6 +407,13 @@ export const mutations = {
     state.showSidebar = value;
     emitStateChanged();
   },
+  setChromeHidden(value: boolean) {
+    if (value === state.chromeHidden) {
+      return;
+    }
+    state.chromeHidden = value;
+    emitStateChanged();
+  },
   setIsUploading(value: boolean) {
     if (value === state.upload.isUploading) {
       return;

@@ -1,5 +1,9 @@
 <template>
-  <header v-if="!isOnlyOffice" :class="['flexbar']" :inert="overlayShown">
+  <header
+    v-if="!isOnlyOffice"
+    :class="['flexbar', { 'header-autohide': isEpubViewer, 'header-hidden': isHeaderHidden }]"
+    :inert="overlayShown"
+  >
     <action
       v-if="!disableNavButtons"
       class="nav-toggle-button"
@@ -81,6 +85,12 @@ export default {
     },
     isOnlyOffice() {
       return getters.currentView() === "onlyOfficeEditor";
+    },
+    isEpubViewer() {
+      return getters.currentView() === "epubViewer";
+    },
+    isHeaderHidden() {
+      return this.isEpubViewer && state.chromeHidden && !this.overlayShown && !this.isSidebarFloating;
     },
     isListingView() {
       return getters.currentView() === "listingView";
@@ -291,6 +301,23 @@ header {
   background-color: var(--panel-bg);
   backdrop-filter: var(--panel-blur);
   color: var(--textPrimary);
+}
+
+header.header-autohide {
+  z-index: 5;
+  transition: transform 0.22s ease, opacity 0.22s ease;
+}
+
+header.header-autohide.header-hidden {
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  header.header-autohide {
+    transition: none;
+  }
 }
 
 :deep(.action.nav-toggle-button .line),

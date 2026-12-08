@@ -13,7 +13,7 @@
     <sidebar v-if="!invalidShare"></sidebar>
     <Scrollbar id="main" :class="{
       moveWithSidebar: moveWithSidebar.shouldMove,
-      'remove-padding-top': isOnlyOffice,
+      'remove-padding-top': isOnlyOffice || isEpubViewer,
       scrollable: scrollable,
     }" :style="[moveWithSidebar.style, spaceForEditorStatusBar]">
       <shelf />
@@ -102,6 +102,9 @@ export default {
     },
     isOnlyOffice() {
       return getters.currentView() === "onlyOfficeEditor";
+    },
+    isEpubViewer() {
+      return getters.currentView() === "epubViewer";
     },
     invalidShare() {
       return getters.isShare() && getters.isInvalidShare();
