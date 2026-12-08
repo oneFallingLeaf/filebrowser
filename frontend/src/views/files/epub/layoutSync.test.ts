@@ -2,7 +2,6 @@ import type { Rendition } from "@likecoin/epub-ts";
 import { describe, expect, it, vi } from "vitest";
 import {
   forceRelayoutRendition,
-  snapPaginatedScroll,
   snapStageDimensions,
   snapStageHeight,
   snapStageWidth,
@@ -96,33 +95,5 @@ describe("syncSpreadSetting & forceRelayoutRendition", () => {
     expect(forceRelayoutRendition(rendition, { width: 0, height: 600 }, "none", 960)).toBe(false);
     expect(forceRelayoutRendition(rendition, { width: 864, height: 600 }, "none", 960)).toBe(false);
     expect(resize).not.toHaveBeenCalled();
-  });
-});
-
-describe("snapPaginatedScroll", () => {
-  it("snaps misaligned LTR scrollLeft back to the nearest page delta boundary", () => {
-    const scrollTo = vi.fn();
-    const container = { scrollLeft: 1440, scrollTop: 0, scrollWidth: 864 * 10 };
-    const rendition = {
-      manager: { isPaginated: true, container, scrollTo },
-      layout: () => ({ delta: 864, name: "reflowable" }),
-    } as unknown as Rendition;
-
-    expect(snapPaginatedScroll(rendition, false)).toBe(true);
-    expect(scrollTo).toHaveBeenCalledWith(1728, 0, true);
-  });
-
-  it("ignores already-aligned scroll positions and skips RTL or fixed-layout books", () => {
-    const scrollTo = vi.fn();
-    const container = { scrollLeft: 1728.4, scrollTop: 0, scrollWidth: 864 * 10 };
-    const rendition = {
-      manager: { isPaginated: true, container, scrollTo },
-      layout: () => ({ delta: 864, name: "reflowable" }),
-    } as unknown as Rendition;
-
-    expect(snapPaginatedScroll(rendition, false)).toBe(false);
-    container.scrollLeft = 1440;
-    expect(snapPaginatedScroll(rendition, true)).toBe(false);
-    expect(scrollTo).not.toHaveBeenCalled();
   });
 });

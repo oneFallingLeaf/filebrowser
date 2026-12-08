@@ -56,14 +56,13 @@ import EpubTocDrawer from "./epub/EpubTocDrawer.vue";
 import { AutoHideMenus, shouldToggleMenusForClick } from "./epub/autoHideMenus";
 import {
   forceRelayoutRendition,
-  snapPaginatedScroll,
   snapStageDimensions,
-  snapStageHeight,
-  snapStageWidth,
   syncSpreadSetting,
 } from "./epub/layoutSync";
 import { LazyArchiveResources } from "./epub/lazyArchiveResources";
 import { pageTurnForKey } from "./epub/pageTurnShortcut";
+import { createReaderChapterView } from "./epub/readerChapterView";
+import { createReaderManager } from "./epub/readerPagination";
 import {
   findActiveTocEntry,
   flattenToc,
@@ -104,15 +103,14 @@ function parseEpubCfiFromHash(): string | null {
 
 function replaceUrlHashWithEpubCfi(cfi: string) {
   const newHash = `#${EPUB_HASH_PREFIX}${encodeURIComponent(cfi)}`;
-  history.replaceState(null, "", `${window.location.pathname}${window.location.search}${newHash}`);
+  if (window.location.hash !== newHash) history.replaceState(history.state, "", newHash);
 }
 
-function cfiToString(cfi: unknown): string {
-  if (typeof cfi === "string") return cfi;
-  if (cfi !== null && typeof (cfi as { toString?: () => string }).toString === "function") {
-    return String((cfi as { toString: () => string }).toString());
+function cancelHashSave() {
+  if (epubHashDebounceTimer !== null) {
+    clearTimeout(epubHashDebounceTimer);
+    epubHashDebounceTimer = null;
   }
-  return "";
 }
 
 const isReady = ref(false);
@@ -178,9 +176,11 @@ watch(
 
 watch(appearance, saveReaderAppearance, { deep: true });
 
-watch([chapterCss, chapterFontCss], ([css, fontCss]) => {
+// Only recolor live pages. Font and spacing changes are applied on relayout,
+// after the existing reading anchor has been captured.
+watch(activePalette, () => {
   for (const contents of rendition?.getContents() ?? []) {
-    setChapterStyles(contents.document, css, fontCss);
+    setChapterStyles(contents.document, chapterCss.value);
   }
 });
 
@@ -190,119 +190,76 @@ let lazyResources: LazyArchiveResources | null = null;
 let epubHashDebounceTimer: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let resizeTimer: number | null = null;
-let prefetchHandle: number | null = null;
-let prefetchUsesIdle = false;
+let readerActions = Promise.resolve();
 let lastRenderedWidth = 0;
 let lastRenderedHeight = 0;
 let lastDevicePixelRatio = window.devicePixelRatio || 1;
 let lastPointerSample = 0;
 let isUnmounted = false;
 let onRelocatedHandler: ((loc: Location) => void) | null = null;
-let onResizedHandler: ((size: { width: number; height: number }) => void) | null = null;
 let onWindowHashChangeHandler: (() => void) | null = null;
 
-function cancelPrefetch() {
-  if (prefetchHandle === null) return;
-  if (prefetchUsesIdle && typeof window.cancelIdleCallback === "function") {
-    window.cancelIdleCallback(prefetchHandle);
-  } else {
-    clearTimeout(prefetchHandle);
-  }
-  prefetchHandle = null;
+function queueReaderAction(action: (current: Rendition) => Promise<unknown>) {
+  readerActions = readerActions.then(async () => {
+    const current = rendition;
+    if (!current || isUnmounted || !isReady.value) return;
+    const previousCfi = current.location?.start?.cfi;
+    try {
+      await action(current);
+    } catch (error) {
+      if (isUnmounted) return;
+      console.warn("EPUB navigation failed:", error);
+      if (!current.manager.views.displayed().length) {
+        // A corrupt chapter can fail after epub-ts has already removed the old view.
+        try {
+          await current.display(previousCfi);
+        } catch {
+          if (!isUnmounted) {
+            isReady.value = false;
+            loadFailed.value = true;
+          }
+        }
+      }
+    }
+    if (isUnmounted) return;
+    // epub-ts reports location on a frame, after display resolves. Let that
+    // report settle before another action captures the reading anchor.
+    await current.q.enqueue(() => {});
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
 }
 
-function scheduleNextChapterPrefetch(sectionIndex: number) {
-  cancelPrefetch();
-  const currentBook = book;
-  if (!currentBook || isUnmounted) return;
-  const run = () => {
-    prefetchHandle = null;
-    if (isUnmounted || book !== currentBook) return;
-    const nextSection = currentBook.spine.get(sectionIndex)?.next?.();
-    if (!nextSection || nextSection.contents) return;
-    void nextSection.load(currentBook.load.bind(currentBook)).catch(() => {});
-  };
-  if (typeof window.requestIdleCallback === "function") {
-    prefetchUsesIdle = true;
-    prefetchHandle = window.requestIdleCallback(run, { timeout: 2000 });
-  } else {
-    prefetchUsesIdle = false;
-    prefetchHandle = window.setTimeout(run, 400);
-  }
-}
+function queueRelayout(force = false) {
+  queueReaderAction(async (current) => {
+    await nextTick();
+    const el = viewer.value;
+    if (isUnmounted || !el) return;
+    const { width, height } = snapStageDimensions(el.getBoundingClientRect());
+    const dpr = window.devicePixelRatio || 1;
+    if (!width || !height) return;
+    if (!force && width === lastRenderedWidth && height === lastRenderedHeight && dpr === lastDevicePixelRatio) {
+      return;
+    }
 
-async function applyPageLayoutChange() {
-  const currentRendition = rendition;
-  const viewerEl = viewer.value;
-  if (!currentRendition || !viewerEl || !isReady.value) return;
-
-  if (resizeTimer !== null) {
-    clearTimeout(resizeTimer);
-    resizeTimer = null;
-  }
-
-  const cfi = cfiToString(currentRendition.location?.start?.cfi);
-  await nextTick();
-  if (isUnmounted || rendition !== currentRendition) return;
-
-  const size = snapStageDimensions(viewerEl.getBoundingClientRect());
-  if (size.width > 0 && size.height > 0) {
-    lastRenderedWidth = size.width;
-    lastRenderedHeight = size.height;
-    lastDevicePixelRatio = window.devicePixelRatio || 1;
+    lastRenderedWidth = width;
+    lastRenderedHeight = height;
+    lastDevicePixelRatio = dpr;
     forceRelayoutRendition(
-      currentRendition,
-      size,
+      current,
+      { width, height },
       spreadModeForLayout(appearance.value.pageLayout),
       MIN_SPREAD_WIDTH,
-      cfi || undefined,
+      current.location?.start?.cfi,
     );
-  }
+  });
 }
 
 function scheduleViewportRelayout() {
-  const viewerEl = viewer.value;
-  if (!viewerEl || !isReady.value) return;
-  const size = snapStageDimensions(viewerEl.getBoundingClientRect());
-  const dpr = window.devicePixelRatio || 1;
-  if (
-    !size.width ||
-    !size.height ||
-    (size.width === lastRenderedWidth &&
-      size.height === lastRenderedHeight &&
-      dpr === lastDevicePixelRatio)
-  ) {
-    return;
-  }
-  if (resizeTimer !== null) {
-    clearTimeout(resizeTimer);
-  }
+  if (!isReady.value) return;
+  if (resizeTimer !== null) clearTimeout(resizeTimer);
   resizeTimer = window.setTimeout(() => {
     resizeTimer = null;
-    const currentRendition = rendition;
-    const el = viewer.value;
-    if (isUnmounted || !currentRendition || !el) return;
-    const current = snapStageDimensions(el.getBoundingClientRect());
-    const currentDpr = window.devicePixelRatio || 1;
-    if (
-      current.width > 0 &&
-      current.height > 0 &&
-      (current.width !== lastRenderedWidth ||
-        current.height !== lastRenderedHeight ||
-        currentDpr !== lastDevicePixelRatio)
-    ) {
-      const cfi = cfiToString(currentRendition.location?.start?.cfi);
-      lastRenderedWidth = current.width;
-      lastRenderedHeight = current.height;
-      lastDevicePixelRatio = currentDpr;
-      forceRelayoutRendition(
-        currentRendition,
-        current,
-        spreadModeForLayout(appearance.value.pageLayout),
-        MIN_SPREAD_WIDTH,
-        cfi || undefined,
-      );
-    }
+    queueRelayout();
   }, 100);
 }
 
@@ -315,16 +272,16 @@ watch(
     () => appearance.value.lineSpacing,
   ],
   () => {
-    void applyPageLayoutChange();
+    queueRelayout(true);
   },
 );
 
 function nextPage() {
-  void rendition?.next();
+  queueReaderAction((current) => current.next());
 }
 
 function prevPage() {
-  void rendition?.prev();
+  queueReaderAction((current) => current.prev());
 }
 
 function toggleToc() {
@@ -333,8 +290,6 @@ function toggleToc() {
 
 function onSelectTocEntry(entry: TocEntry) {
   if (!entry.href) return;
-  selectedTocId.value = entry.id;
-  chapterTitle.value = entry.label;
   tocOpen.value = false;
 
   const spineHrefs = (book?.spine?.items ?? [])
@@ -343,7 +298,9 @@ function onSelectTocEntry(entry: TocEntry) {
   const navPath = book?.packaging?.navPath || book?.packaging?.ncxPath || undefined;
   const target = resolveTocTarget(entry.href, spineHrefs, navPath);
   if (target) {
-    void rendition?.display(target).catch(() => {});
+    queueReaderAction(async (current) => {
+      if (await current.display(target)) selectedTocId.value = entry.id;
+    });
   }
 }
 
@@ -471,7 +428,7 @@ onMounted(async () => {
       getRequestViewToken(state.req) ?? getCachedViewToken(state.req.source ?? "");
 
     // Load the EPUB engine chunk in parallel with refreshing the view token.
-    const [{ default: ePub }, refreshed] = await Promise.all([
+    const [{ Book: EngineBook, Rendition: EngineRendition, Navigation, PageList }, refreshed] = await Promise.all([
       import("@likecoin/epub-ts"),
       ensureViewToken(state.req.source ?? "").catch((err) => {
         console.warn("Failed to refresh view token for EPUB preview:", err);
@@ -510,13 +467,33 @@ onMounted(async () => {
     const viewerEl = viewer.value;
     if (isUnmounted || !viewerEl) return;
 
-    // Skip eager whole-archive blob unpacking; resolve each chapter's assets lazily on demand.
-    const newBook = ePub(epubUrl, { openAs: "epub", replacements: "none" });
+    // A missing optional navigation document should not block opening the spine.
+    const newBook = new EngineBook({ replacements: "none" });
+    const loadNavigation = newBook.loadNavigation.bind(newBook);
+    newBook.loadNavigation = async (packaging) => {
+      try {
+        return await loadNavigation(packaging);
+      } catch {
+        newBook.pageList = new PageList();
+        newBook.navigation = new Navigation();
+        return newBook.navigation;
+      }
+    };
+    try {
+      await newBook.open(epubUrl, "epub");
+      await newBook.opened;
+    } catch (error) {
+      newBook.destroy();
+      throw error;
+    }
+    if (isUnmounted) {
+      newBook.destroy();
+      return;
+    }
     book = newBook;
-    newBook.on("openFailed", () => {
-      loadFailed.value = true;
-    });
 
+    // Resolve assets on demand, without racing a separate prefetch against
+    // epub-ts's async document hooks and cache.
     newBook.spine.hooks.content.register(async (doc: Document, section: { url?: string }) => {
       if (isUnmounted || !newBook.archive || !section?.url) return;
       if (!lazyResources) {
@@ -525,77 +502,12 @@ onMounted(async () => {
       await lazyResources.rewriteDocument(doc, section.url);
     });
 
-    // Pass this instance's element; the file view may mount multiple preview panes.
-    const newRendition = newBook.renderTo(viewerEl, {
-      width: "100%",
-      height: "100%",
-      spread: spreadModeForLayout(appearance.value.pageLayout),
-      minSpreadWidth: MIN_SPREAD_WIDTH,
-      flow: "paginated",
-    });
-    rendition = newRendition;
-    newRendition.hooks.content.register((contents: { document: Document; expand?: () => void }) => {
-      setChapterStyles(contents.document, chapterCss.value, chapterFontCss.value);
-      const fonts = contents.document.fonts;
-      if (appearance.value.font !== "publisher" && fonts?.ready) {
-        void fonts.ready.then(() => {
-          if (isUnmounted || rendition !== newRendition) return;
-          contents.expand?.();
-          snapPaginatedScroll(newRendition, rightToLeft.value);
-        });
-      }
-    });
-
-    let manager: object | undefined;
-    Object.defineProperty(newRendition, "manager", {
-      configurable: true,
-      get: () => manager,
-      set: (value?: object) => {
-        manager = value;
-        if (!value) return;
-        let stage: { size: (width?: string | number | null, height?: string | number | null) => unknown } | undefined;
-        Object.defineProperty(value, "stage", {
-          configurable: true,
-          get: () => stage,
-          set: (created: typeof stage) => {
-            if (created) {
-              const size = created.size.bind(created);
-              created.size = (width, height) => {
-                const measured = snapStageDimensions(viewerEl.getBoundingClientRect());
-                const nextWidth =
-                  typeof width === "number" && width > 0
-                    ? snapStageWidth(width)
-                    : measured.width || width || "100%";
-                const nextHeight =
-                  typeof height === "number" && height > 0
-                    ? snapStageHeight(height)
-                    : measured.height || height || "100%";
-                return size(nextWidth, nextHeight);
-              };
-            }
-            stage = created;
-          },
-        });
-      },
-    });
-
-    await newRendition.started;
-    if (isUnmounted) return;
-    fixedLayout.value = newRendition.layout()?.name === "pre-paginated";
-    rightToLeft.value = newBook.packaging?.metadata.direction === "rtl";
-    bookTitle.value = (newBook.packaging?.metadata?.title ?? "").trim();
+    const { metadata } = newBook.packaging;
+    fixedLayout.value = metadata.layout === "pre-paginated" || newBook.displayOptions?.fixedLayout === "true";
+    rightToLeft.value = metadata.direction === "rtl";
+    bookTitle.value = (metadata.title ?? "").trim();
     tocEntries.value = flattenToc(newBook.navigation?.toc);
-    syncSpreadSetting(newRendition, spreadModeForLayout(appearance.value.pageLayout), MIN_SPREAD_WIDTH);
 
-    onResizedHandler = (size: { width: number; height: number }) => {
-      if (size.width > 0 && size.height > 0) {
-        lastRenderedWidth = size.width;
-        lastRenderedHeight = size.height;
-      }
-    };
-    newRendition.on("resized", onResizedHandler);
-
-    // Wait for Vue to apply any fixedLayout maxWidth update before attachTo/display measures viewerEl.
     await nextTick();
     if (isUnmounted) return;
     const initialSize = snapStageDimensions(viewerEl.getBoundingClientRect());
@@ -603,9 +515,27 @@ onMounted(async () => {
     lastRenderedHeight = initialSize.height;
     lastDevicePixelRatio = window.devicePixelRatio || 1;
 
+    // Explicit sizes prevent the engine's window-resize handler from racing
+    // the reader's ResizeObserver and navigation queue.
+    rendition = newBook.renderTo(viewerEl, {
+      width: initialSize.width || "100%",
+      height: initialSize.height || "100%",
+      spread: spreadModeForLayout(appearance.value.pageLayout),
+      minSpreadWidth: MIN_SPREAD_WIDTH,
+      flow: "paginated",
+      resizeOnOrientationChange: false,
+      manager: createReaderManager(EngineRendition),
+      view: createReaderChapterView(EngineRendition, (doc) => {
+        setChapterStyles(doc, chapterCss.value, chapterFontCss.value);
+      }),
+    });
+    const newRendition = rendition;
+    await newRendition.started;
+    if (isUnmounted) return;
+    syncSpreadSetting(newRendition, spreadModeForLayout(appearance.value.pageLayout), MIN_SPREAD_WIDTH);
+
     onRelocatedHandler = (loc: Location) => {
-      snapPaginatedScroll(newRendition, rightToLeft.value);
-      const start = loc?.start;
+      const start = loc.start;
       if (start?.displayed) {
         pageNumber.value = start.displayed.page ?? 0;
         pageTotal.value = start.displayed.total ?? 0;
@@ -613,25 +543,13 @@ onMounted(async () => {
       if (start?.href) {
         currentHref.value = start.href;
         const active = findActiveTocEntry(tocEntries.value, start.href, selectedTocId.value);
-        if (active) {
-          chapterTitle.value = active.label;
-          if (selectedTocId.value && active.id !== selectedTocId.value) {
-            selectedTocId.value = "";
-          }
-        } else {
-          selectedTocId.value = "";
-        }
-      }
-      if (typeof start?.index === "number") {
-        scheduleNextChapterPrefetch(start.index);
+        chapterTitle.value = active?.label ?? "";
+        if (active?.id !== selectedTocId.value) selectedTocId.value = "";
       }
 
-      if (!isReady.value) return;
-      const cfi = cfiToString(start?.cfi);
+      const cfi = start?.cfi;
       if (!cfi) return;
-      if (epubHashDebounceTimer !== null) {
-        clearTimeout(epubHashDebounceTimer);
-      }
+      cancelHashSave();
       epubHashDebounceTimer = window.setTimeout(() => {
         epubHashDebounceTimer = null;
         replaceUrlHashWithEpubCfi(cfi);
@@ -641,21 +559,23 @@ onMounted(async () => {
 
     // Restore from `#epubcfi=...` if present, else first linear chapter.
     const initialCfi = parseEpubCfiFromHash();
-    try {
-      if (initialCfi) {
+    if (initialCfi && newRendition.epubcfi.isCfiString(initialCfi)) {
+      try {
         await newRendition.display(initialCfi);
-      } else {
-        await newRendition.display();
+      } catch {
+        if (!isUnmounted) await newRendition.display();
       }
-    } catch {
+    } else {
       await newRendition.display();
     }
     if (isUnmounted) return;
 
     onWindowHashChangeHandler = () => {
+      cancelHashSave();
       const cfi = parseEpubCfiFromHash();
-      if (!cfi) return;
-      newRendition.display(cfi).catch(() => {});
+      if (cfi && newRendition.epubcfi.isCfiString(cfi)) {
+        queueReaderAction((current) => current.display(cfi));
+      }
     };
     window.addEventListener("hashchange", onWindowHashChangeHandler);
 
@@ -681,7 +601,6 @@ onBeforeUnmount(() => {
   isUnmounted = true;
   autoHide.dispose();
   mutations.setChromeHidden(false);
-  cancelPrefetch();
   window.removeEventListener("keydown", turnPageWithKey);
   window.removeEventListener("mousemove", onWindowMouseMove);
   window.removeEventListener("focusin", onWindowFocusIn);
@@ -690,20 +609,13 @@ onBeforeUnmount(() => {
   rendition?.off("keydown", turnPageWithKey);
   rendition?.off("mousemove", onIframeMouseMove);
   rendition?.off("click", onIframeClick);
-  if (rendition && onResizedHandler) {
-    rendition.off("resized", onResizedHandler);
-    onResizedHandler = null;
-  }
   resizeObserver?.disconnect();
   resizeObserver = null;
   if (resizeTimer !== null) {
     clearTimeout(resizeTimer);
     resizeTimer = null;
   }
-  if (epubHashDebounceTimer !== null) {
-    clearTimeout(epubHashDebounceTimer);
-    epubHashDebounceTimer = null;
-  }
+  cancelHashSave();
   if (onWindowHashChangeHandler) {
     window.removeEventListener("hashchange", onWindowHashChangeHandler);
     onWindowHashChangeHandler = null;
@@ -763,7 +675,12 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   min-width: 0;
+  overflow: hidden;
   visibility: hidden;
+}
+
+.epub-pages :deep(.epub-container) {
+  flex-shrink: 0;
 }
 
 .epub-pages.ready {

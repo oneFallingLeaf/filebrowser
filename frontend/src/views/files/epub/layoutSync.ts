@@ -31,21 +31,6 @@ export function snapStageDimensions(rect: { width: number; height: number }): St
   };
 }
 
-interface InternalLayout {
-  settings?: { spread?: string };
-  spread: (spread?: string, min?: number) => boolean;
-  delta?: number;
-  name?: string;
-}
-
-interface InternalManager {
-  stage?: unknown;
-  _stageSize?: { width: number; height: number };
-  container?: HTMLElement;
-  isPaginated?: boolean;
-  scrollTo?: (x: number, y: number, silent?: boolean) => void;
-}
-
 /**
  * Keeps `layout.settings.spread` in sync with the requested spread mode.
  * Workaround for epub-ts: `Layout.spread()` updates `_spread` without updating
@@ -59,11 +44,9 @@ export function syncSpreadSetting(
 ): void {
   rendition.settings.spread = spreadMode;
   rendition.settings.minSpreadWidth = minSpreadWidth;
-  const layout = rendition.layout() as unknown as InternalLayout | undefined;
+  const layout = rendition.layout();
   if (layout) {
-    if (layout.settings) {
-      layout.settings.spread = spreadMode;
-    }
+    layout.settings.spread = spreadMode;
     layout.spread(spreadMode, minSpreadWidth);
   }
 }
@@ -85,40 +68,10 @@ export function forceRelayoutRendition(
 
   syncSpreadSetting(rendition, spreadMode, minSpreadWidth);
 
-  const manager = rendition.manager as unknown as InternalManager | undefined;
+  const manager = rendition.manager;
   if (!manager?.stage) return false;
 
   manager._stageSize = undefined;
   rendition.resize(dimensions.width, dimensions.height, cfi || undefined);
-  return true;
-}
-
-/**
- * Ensures horizontal LTR paginated `scrollLeft` stays snapped to an exact multiple
- * of `layout.delta` so browser zoom or layout reflow cannot leave the viewport
- * straddling a column gap between two pages.
- */
-export function snapPaginatedScroll(rendition: Rendition, rightToLeft: boolean): boolean {
-  if (rightToLeft) return false;
-  const manager = rendition.manager as unknown as InternalManager | undefined;
-  const layout = rendition.layout() as unknown as InternalLayout | undefined;
-  const container = manager?.container;
-  const delta = layout?.delta ?? 0;
-
-  if (!manager?.isPaginated || !container || delta <= 0 || layout?.name === "pre-paginated") {
-    return false;
-  }
-
-  const maxScroll = Math.max(0, container.scrollWidth - delta);
-  const current = container.scrollLeft;
-  const snapped = Math.min(maxScroll, Math.max(0, Math.round(current / delta) * delta));
-
-  if (Math.abs(current - snapped) <= 1) return false;
-
-  if (typeof manager.scrollTo === "function") {
-    manager.scrollTo(snapped, container.scrollTop, true);
-  } else {
-    container.scrollLeft = snapped;
-  }
   return true;
 }
